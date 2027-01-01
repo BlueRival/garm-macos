@@ -234,6 +234,19 @@ is a free label. Extra specs are strict (unknown keys are refused) and bounded
 by `max_cpu` / `max_memory_mb` / `max_disk_gb`. `--max-runners` above 2 only
 queues: the provider refuses the third concurrent VM.
 
+### Install script
+
+GARM sends the template of the pool or scale set as an install script, and the provider runs it in the
+guest. Without one the provider runs its built-in script, `provider/runner_install.tmpl`. A GARM that
+requires a template for `darwin` can use the same file:
+
+```sh
+garm-cli template create --name github_darwin --os-type darwin --forge-type github \
+  --path provider/runner_install.tmpl
+```
+
+The provider checks the guest user and installs the CA bundle before either script.
+
 ### Runner-group caveat for public repositories
 
 GitHub's default runner group does not serve **public** repositories for
@@ -253,7 +266,8 @@ request workflows on it without approval.
   anything else is refused before ssh is started.
 - Names, URLs, labels, tokens, checksums, file names and the CA bundle are
   validated against allow-lists (CA bundles are parsed as PEM and re-encoded).
-  `runner_install_template` / `pre_install_scripts` overrides are not honoured.
+  The install script GARM sends as `runner_install_template` runs as it is: GARM and its
+  templates are trusted. `pre_install_scripts` is refused.
 - The instance token and runner credentials reach the guest on stdin only and
   are written with mode 0600; no `set -x` tracing.
 - Parsers (provider config, extra specs, validators, script rendering) are

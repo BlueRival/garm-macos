@@ -163,7 +163,7 @@ func (p *Provider) CreateInstance(ctx context.Context, bp params.BootstrapInstan
 		return params.ProviderInstance{}, gerrors.NewBadRequestError("image %q is neither base_image nor in allowed_images", image)
 	}
 	// Validate and render before spending a VM.
-	script, err := RenderBootstrap(bp, p.cfg.GuestUser)
+	script, err := BootstrapScript(bp, spec, p.cfg.GuestUser)
 	if err != nil {
 		return params.ProviderInstance{}, gerrors.NewBadRequestError("%s", err)
 	}
@@ -195,7 +195,9 @@ func (p *Provider) CreateInstance(ctx context.Context, bp params.BootstrapInstan
 		return params.ProviderInstance{}, p.withLog(ctx, vm, fmt.Errorf("instance %s: %w", vm, err))
 	}
 	if err := p.host.RunScript(ctx, vm, script); err != nil {
-		return params.ProviderInstance{}, fmt.Errorf("instance %s: runner bootstrap: %w", vm, err)
+		// A script that traces its commands prints the token, and GARM logs this error.
+		msg := strings.ReplaceAll(err.Error(), bp.InstanceToken, "***")
+		return params.ProviderInstance{}, fmt.Errorf("instance %s: runner bootstrap: %s", vm, msg)
 	}
 	ok = true
 	return params.ProviderInstance{

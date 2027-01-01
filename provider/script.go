@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"crypto/x509"
+	_ "embed"
 	"encoding/pem"
 	"fmt"
 	"strings"
@@ -13,96 +14,49 @@ import (
 	"github.com/cloud-pool-managers/garm-provider-tart/internal/safe"
 )
 
-// darwinTemplate is the macOS counterpart of cloudconfig.CloudConfigTemplate
-// (upstream ships Linux and Windows only). It is rendered by
-// cloudconfig.InstallRunnerScript with upstream's InstallRunnerParams, after
-// every value has passed internal/safe, so the double-quoted shell strings
-// below cannot be broken out of. The script is delivered on stdin; the whole
-// body is a function called with </dev/null so no command can swallow the
-// rest of the script from stdin.
-const darwinTemplate = `#!/bin/bash
-set -euo pipefail
-umask 077
+// installTemplate is the built-in install script. It is a file because GARM can use it too, as the template
+// of a darwin scale set or pool. Every value has passed internal/safe before it is rendered here, so the
+// double-quoted shell strings in it cannot be broken out of. The whole body is a function called with
+// </dev/null, so no command can swallow the rest of the script from stdin.
+//
+//go:embed runner_install.tmpl
+var installTemplate string
 
-main() {
-CALLBACK_URL="{{ .CallbackURL }}"
-METADATA_URL="{{ .MetadataURL }}"
-BEARER_TOKEN="{{ .CallbackToken }}"
-RUN_HOME="$HOME/actions-runner"
-
-# The bearer token reaches curl through a process-substitution header file,
-# never on a command line.
-gcurl() { curl --retry 5 --retry-delay 5 --retry-connrefused --fail -s -H @<(printf 'Authorization: Bearer %s' "$BEARER_TOKEN") "$@"; }
-
-STATUS_URL="${CALLBACK_URL%/}"
-STATUS_URL="${STATUS_URL%/status}"
-call() { gcurl -X POST -H 'Accept: application/json' -d "$1" "${STATUS_URL}/status" || echo "failed to call home" >&2; }
-sendStatus() { call "{\"status\": \"installing\", \"message\": \"$1\"}"; }
-fail() { call "{\"status\": \"failed\", \"message\": \"$1\"}"; exit 1; }
-success() { call "{\"status\": \"idle\", \"message\": \"$1\", \"agent_id\": ${2:-null}}"; }
-systemInfo() {
-	gcurl -X POST -H 'Accept: application/json' \
-		-d "{\"os_name\": \"$(sw_vers -productName)\", \"os_version\": \"$(sw_vers -productVersion)\", \"agent_id\": ${1:-null}}" \
-		"${STATUS_URL}/system-info/" || true
-}
-
-[ "$(id -un)" = "{{ .RunnerUsername }}" ] || fail "guest agent runs as another user than guest_user {{ .RunnerUsername }}"
-
-{{- if .CABundle }}
-sendStatus "installing CA bundle"
-CA_FILE="$(mktemp -t garm-ca)"
-cat > "$CA_FILE" <<'GARM_CA_EOF'
-{{ .CABundle }}
+// prelude is what the provider itself adds in front of every install script, its own or the one of GARM:
+// the guest user must be the configured one, and the guest must trust the CA bundle before it calls GARM.
+func prelude(guestUser string, bundle []byte) ([]byte, error) {
+	var b bytes.Buffer
+	fmt.Fprintf(&b, `#!/bin/bash
+[ "$(id -un)" = "%[1]s" ] || { echo "guest agent runs as another user than guest_user %[1]s" >&2; exit 1; }
+`, guestUser)
+	if len(bundle) == 0 {
+		return b.Bytes(), nil
+	}
+	ca, err := canonicalCA(bundle)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(&b, `CA_FILE="$(mktemp -t garm-ca)" && cat > "$CA_FILE" <<'GARM_CA_EOF'
+%s
 GARM_CA_EOF
-sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_FILE" || fail "failed to trust CA bundle"
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_FILE" || { echo "failed to trust CA bundle" >&2; exit 1; }
 rm -f "$CA_FILE"
-{{- end }}
-
-if [ ! -x "$RUN_HOME/run.sh" ]; then
-	sendStatus "downloading tools from {{ .DownloadURL }}"
-	ARCHIVE="$HOME/{{ .FileName }}"
-	if [ -n "{{ .TempDownloadToken }}" ]; then
-		curl --retry 5 --retry-delay 5 --retry-connrefused --fail -sL -H @<(printf 'Authorization: Bearer %s' "{{ .TempDownloadToken }}") -o "$ARCHIVE" "{{ .DownloadURL }}" || fail "failed to download tools"
-	else
-		curl --retry 5 --retry-delay 5 --retry-connrefused --fail -sL -o "$ARCHIVE" "{{ .DownloadURL }}" || fail "failed to download tools"
-	fi
-	{{- with index .ExtraContext "sha256" }}
-	echo "{{ . }}  $ARCHIVE" | shasum -a 256 -c - >/dev/null || fail "runner archive checksum mismatch"
-	{{- end }}
-	mkdir -p "$RUN_HOME" || fail "failed to create actions-runner folder"
-	sendStatus "extracting runner"
-	tar xzf "$ARCHIVE" -C "$RUN_HOME" || fail "failed to extract runner"
-	rm -f "$ARCHIVE"
-else
-	sendStatus "using cached runner found in $RUN_HOME"
-fi
-cd "$RUN_HOME"
-
-sendStatus "configuring runner"
-{{- if .UseJITConfig }}
-getFile() { gcurl -X GET -H 'Accept: application/json' "${METADATA_URL}/$1" -o "$2"; }
-getFile credentials/runner .runner || fail "failed to get runner file"
-getFile credentials/credentials .credentials || fail "failed to get credentials file"
-getFile credentials/credentials_rsaparams .credentials_rsaparams || fail "failed to get credentials_rsaparams file"
-chmod 600 .runner .credentials .credentials_rsaparams
-{{- else }}
-GITHUB_TOKEN="$(gcurl -X GET -H 'Accept: application/json' "${METADATA_URL}/runner-registration-token/")" || fail "failed to get registration token"
-./config.sh --unattended --url "{{ .RepoURL }}" --token "$GITHUB_TOKEN" {{ if .GitHubRunnerGroup }}--runnergroup "{{ .GitHubRunnerGroup }}" {{ end }}--name "{{ .RunnerName }}" --labels "{{ .RunnerLabels }}" --no-default-labels --ephemeral >/dev/null || fail "failed to configure runner"
-unset GITHUB_TOKEN
-{{- end }}
-
-sendStatus "starting runner"
-nohup ./run.sh >"$HOME/runner.log" 2>&1 </dev/null &
-RUNNER_PID=$!
-sleep 3
-kill -0 "$RUNNER_PID" 2>/dev/null || fail "runner exited right after start"
-
-AGENT_ID="$(grep -o '"agentId" *: *[0-9]*' .runner | tr -dc 0-9 || true)"
-systemInfo "${AGENT_ID:-null}"
-success "runner successfully installed" "${AGENT_ID:-null}"
+`, ca)
+	return b.Bytes(), nil
 }
-main </dev/null
-`
+
+// BootstrapScript returns what runs in the guest: the prelude, then the script GARM sent, or the built-in
+// one when GARM sent none.
+func BootstrapScript(bp params.BootstrapInstance, spec Spec, guestUser string) ([]byte, error) {
+	if len(spec.RunnerInstallTemplate) == 0 {
+		return RenderBootstrap(bp, guestUser)
+	}
+	pre, err := prelude(guestUser, bp.CACertBundle)
+	if err != nil {
+		return nil, err
+	}
+	return append(pre, spec.RunnerInstallTemplate...), nil
+}
 
 // SelectTools returns the macOS arm64 runner download from the tool list.
 func SelectTools(tools []params.RunnerApplicationDownload) (params.RunnerApplicationDownload, error) {
@@ -198,11 +152,9 @@ func RenderBootstrap(bp params.BootstrapInstance, guestUser string) ([]byte, err
 			return nil, err
 		}
 	}
-	ca := ""
-	if len(bp.CACertBundle) > 0 {
-		if ca, err = canonicalCA(bp.CACertBundle); err != nil {
-			return nil, err
-		}
+	pre, err := prelude(guestUser, bp.CACertBundle)
+	if err != nil {
+		return nil, err
 	}
 	ip := cloudconfig.InstallRunnerParams{
 		FileName:          tool.GetFilename(),
@@ -217,11 +169,14 @@ func RenderBootstrap(bp params.BootstrapInstance, guestUser string) ([]byte, err
 		CallbackURL:       bp.CallbackURL,
 		CallbackToken:     bp.InstanceToken,
 		GitHubRunnerGroup: bp.GitHubRunnerGroup,
-		CABundle:          ca,
 		ExtraContext:      extra,
 		UseJITConfig:      bp.JitConfigEnabled,
 		// EnableBootDebug is deliberately not forwarded: bash -x would echo
 		// the tokens into the stderr we may log.
 	}
-	return cloudconfig.InstallRunnerScript(ip, params.Darwin, darwinTemplate)
+	script, err := cloudconfig.InstallRunnerScript(ip, params.Darwin, installTemplate)
+	if err != nil {
+		return nil, err
+	}
+	return append(pre, script...), nil
 }
