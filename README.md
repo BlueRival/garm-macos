@@ -87,6 +87,10 @@ rewritten in place under a running job) that runs
 `tart run` and then removes the job's own label. Without it, launchd relaunches
 a `launchctl submit` job that ran 10 s or more even after a clean exit, so a VM
 stopped with `tart stop` would boot again.
+The script also starts the VM again, 10 times at most, when `tart run` fails
+within 5 seconds: `tart list` opens the disk of every stopped VM for a moment,
+and a VM whose disk is open elsewhere does not start. You may run `tart list` on
+the Mac at any time.
 
 ## Upgrading from v0.1.0
 

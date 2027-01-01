@@ -250,9 +250,20 @@ const (
 // job's own label so that launchd does not relaunch a VM that was shut down
 // (or crashed), and returns tart's exit status. Fixed text: no bootstrap
 // field is ever interpolated into it.
+//
+// A start that fails (status 1) within 5 seconds is tried again, 10 times at
+// most. `tart list` opens the disk of every stopped VM for a moment, and a VM
+// whose disk is open elsewhere does not start ("The virtual machine failed to
+// start."). A VM that ran longer is never started again.
 const WrapperScript = `#!/bin/sh
-"$3" run --no-graphics "$4"
-rc=$?
+starts=0
+while :; do
+	began=$(date +%s)
+	"$3" run --no-graphics "$4"
+	rc=$?
+	starts=$((starts + 1))
+	[ "$rc" -eq 1 ] && [ "$starts" -lt 10 ] && [ $(($(date +%s) - began)) -lt 5 ] || break
+done
 "$2" remove "$1"
 exit $rc
 `
