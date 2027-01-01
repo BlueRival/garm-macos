@@ -39,6 +39,7 @@ type fakeMac struct {
 	noIP     bool
 	agentBad int // exec /usr/bin/true fails this many times
 	failExec bool
+	execErr  string // what the install script prints when it fails
 	scripts  [][]byte
 	remotes  []string
 	// failVerbs makes every `tart <verb>` fail (error injection).
@@ -156,6 +157,9 @@ func (m *fakeMac) Run(_ context.Context, name string, args []string, stdin []byt
 		if f[2] == "-i" {
 			if m.failExec {
 				return fail("bootstrap failed")
+			}
+			if m.execErr != "" {
+				return fail(m.execErr)
 			}
 			m.scripts = append(m.scripts, stdin)
 			return host.Result{}, nil

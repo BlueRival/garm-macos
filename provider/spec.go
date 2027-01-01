@@ -11,15 +11,18 @@ import (
 )
 
 // maxSpecBytes bounds the pool extra specs before they are parsed.
-const maxSpecBytes = 16 << 10
+// GARM accepts install scripts of up to 1 MiB, which are larger as base64.
+const maxSpecBytes = 2 << 20
 
 // Spec is the per-pool extra specs document. Unknown keys are refused, so a
-// typo (or a GARM-level template override we do not honour) is an error and
-// not a silent no-op.
+// typo is an error and not a silent no-op.
 type Spec struct {
 	CPU      int `json:"cpu,omitempty"`
 	MemoryMB int `json:"memory_mb,omitempty"`
 	DiskGB   int `json:"disk_gb,omitempty"`
+	// RunnerInstallTemplate is the install script GARM sends for the pool or scale set, base64 in JSON. It
+	// replaces the built-in script.
+	RunnerInstallTemplate []byte `json:"runner_install_template,omitempty"`
 }
 
 // ParseSpec strictly parses and bounds the extra specs against cfg, and
@@ -67,7 +70,8 @@ const extraSpecsSchema = `{
   "properties": {
     "cpu": {"type": "integer", "minimum": 1, "description": "vCPUs given to the VM (default: provider default_cpu)."},
     "memory_mb": {"type": "integer", "minimum": 1024, "description": "Memory in MiB (default: provider default_memory_mb)."},
-    "disk_gb": {"type": "integer", "minimum": 0, "description": "Disk size in GB; grow only, 0 keeps the image size."}
+    "disk_gb": {"type": "integer", "minimum": 0, "description": "Disk size in GB; grow only, 0 keeps the image size."},
+    "runner_install_template": {"type": "string", "contentEncoding": "base64", "description": "Install script to run in the guest in place of the built-in one. GARM sets it from the template of the pool or scale set."}
   }
 }`
 
