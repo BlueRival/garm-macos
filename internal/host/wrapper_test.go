@@ -3,6 +3,7 @@
 package host
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,39 +11,68 @@ import (
 	"testing"
 )
 
-// The wrapper runs tart, then removes its own launchd label (so a graceful
-// `tart stop` is not followed by a KeepAlive relaunch), and returns tart's
-// exit status. Stubs record the order of the two commands.
-func TestWrapperRunsTartThenRemovesItsLabel(t *testing.T) {
+// runWrapper runs the wrapper with stubs for tart, launchctl and date, and
+// returns its exit status and the commands in the order in which they ran.
+// The body of the tart stub can use $n, the number of the start; the clock of
+// the date stub is the file named $clock, in seconds.
+func runWrapper(t *testing.T, tart string) (int, string) {
+	t.Helper()
 	dir := t.TempDir()
-	trace := filepath.Join(dir, "trace")
-	stub := func(name, body string) string {
+	trace, clock, count := filepath.Join(dir, "trace"), filepath.Join(dir, "clock"), filepath.Join(dir, "count")
+	write := func(name, body string) string {
 		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o700); err != nil {
+		if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		return p
 	}
-	tart := stub("tart", `echo "tart $*" >> "`+trace+`"; exit 3`)
-	lctl := stub("launchctl", `echo "launchctl $*" >> "`+trace+`"`)
-	script := filepath.Join(dir, "run-vm.sh")
-	if err := os.WriteFile(script, []byte(WrapperScript), 0o600); err != nil {
+	write("clock", "100")
+	write("count", "0")
+	write("date", "#!/bin/sh\ncat '"+clock+"'\n")
+	tartStub := write("tart", "#!/bin/sh\necho \"tart $*\" >> '"+trace+"'\nclock='"+clock+"'\n"+
+		"read -r n < '"+count+"'; n=$((n + 1)); echo $n > '"+count+"'\n"+tart+"\n")
+	lctl := write("launchctl", "#!/bin/sh\necho \"launchctl $*\" >> '"+trace+"'\n")
+	cmd := exec.Command("/bin/sh", write("run-vm.sh", WrapperScript), "garm.tart.vm", lctl, tartStub, "vm")
+	cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin"}
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if err != nil && !errors.As(err, &ee) {
 		t.Fatal(err)
 	}
-	err := exec.Command("/bin/sh", script, "garm.tart.vm", lctl, tart, "vm").Run()
-	ee, ok := err.(*exec.ExitError)
-	if !ok || ee.ExitCode() != 3 {
-		t.Fatalf("want tart's exit status 3, got %v", err)
+	b, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
 	}
-	b, rerr := os.ReadFile(trace)
-	if rerr != nil {
-		t.Fatal(rerr)
-	}
-	want := "tart run --no-graphics vm\nlaunchctl remove garm.tart.vm\n"
-	if string(b) != want {
-		t.Fatalf("trace %q, want %q", b, want)
-	}
-	if strings.Contains(WrapperScript, "$(") || strings.Contains(WrapperScript, "`") {
-		t.Fatal("the wrapper must interpolate nothing")
+	return cmd.ProcessState.ExitCode(), string(b)
+}
+
+const (
+	wrapperRun    = "tart run --no-graphics vm\n"
+	wrapperRemove = "launchctl remove garm.tart.vm\n"
+)
+
+// The wrapper runs tart, then removes its own launchd label (so a graceful
+// `tart stop` is not followed by a KeepAlive relaunch), and returns tart's
+// exit status.
+func TestWrapper(t *testing.T) {
+	for name, c := range map[string]struct {
+		tart   string
+		starts int
+		code   int
+	}{
+		"a VM that is shut down":                   {"exit 0", 1, 0},
+		"a VM that ran and then failed":            {"echo 160 > $clock; exit 1", 1, 1},
+		"a start ended by a signal":                {"exit 143", 1, 143},
+		"another status than a failed start":       {"exit 3", 1, 3},
+		"a disk in use at the first two starts":    {"[ $n -gt 2 ] || exit 1", 3, 0},
+		"a start that fails every time":            {"exit 1", 10, 1},
+		"a failed start, then a VM that ran a day": {"[ $n -gt 1 ] || exit 1; echo 86500 > $clock; exit 1", 2, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, trace := runWrapper(t, c.tart)
+			if want := strings.Repeat(wrapperRun, c.starts) + wrapperRemove; code != c.code || trace != want {
+				t.Fatalf("status %d and trace %q, want %d and %q", code, trace, c.code, want)
+			}
+		})
 	}
 }
